@@ -21,33 +21,18 @@ __device__ inline static void load_async(RT &dst, const TM &src) {
         using U  = typename TM::dtype;
         using U2 = base_types::packing<typename TM::dtype>::packed_type;
 
-        if constexpr (sizeof(typename TM::dtype) == 1) {
+        if constexpr (sizeof(typename TM::dtype) <= 2) {
             #pragma unroll
             for(int i = 0; i < RT::height; i++) {
                 #pragma unroll
                 for(int j = 0; j < RT::width; j++) {
                     asm volatile(
-                        "tcgen05.ld.sync.aligned.16x128b.x2.b32 {%0, %1, %2, %3}, [%4];\n"   // pack::16b doesn't make sense for fp8
+                        "tcgen05.ld.sync.aligned.16x128b.x2.b32 {%0, %1, %2, %3}, [%4];\n"
                         : "=r"(*(uint32_t*) &dst.tiles[i][j].data[0]),
                             "=r"(*(uint32_t*) &dst.tiles[i][j].data[1]),
                             "=r"(*(uint32_t*) &dst.tiles[i][j].data[2]),
                             "=r"(*(uint32_t*) &dst.tiles[i][j].data[3])
                         : "r"(src.addr + ((i * RT::tile_size_row) << 16) + (j * RT::tile_size_col)/(4/(uint32_t)sizeof(U)))
-                    );
-                }
-            }
-        } else if constexpr (sizeof(typename TM::dtype) == 2) {
-            #pragma unroll
-            for(int i = 0; i < RT::height; i++) {
-                #pragma unroll
-                for(int j = 0; j < RT::width; j++) {
-                    asm volatile(
-                        "tcgen05.ld.sync.aligned.16x128b.x2.pack::16b.b32 {%0, %1, %2, %3}, [%4];\n"
-                        : "=r"(*(uint32_t*) &dst.tiles[i][j].data[0]),
-                            "=r"(*(uint32_t*) &dst.tiles[i][j].data[1]),
-                            "=r"(*(uint32_t*) &dst.tiles[i][j].data[2]),
-                            "=r"(*(uint32_t*) &dst.tiles[i][j].data[3])
-                        : "r"(src.addr + ((i * RT::tile_size_row) << 16) + (j * RT::tile_size_col))
                     );
                 }
             }
