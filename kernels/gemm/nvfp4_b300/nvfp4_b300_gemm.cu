@@ -600,78 +600,148 @@ __device__ inline void quantize_kernel(const globals &G) {
 
     // We have 128 threads per block. Each thread handles 1 row of 128 elements.
     const int tile_row = tid;
-    constexpr int NUM_K_BLOCKS_HALF = globals::TILE_N / globals::K_BLOCK_SIZE / 2;  // 4
-    constexpr int N_PER_K_BLOCK = globals::K_BLOCK_SIZE / 2;                        // 8
-    bf16_2 A_bf16_reg[2][NUM_K_BLOCKS_HALF][N_PER_K_BLOCK]; // [col_half][k_block][elem]
-    fp8e4m3 A_sc_reg[2][NUM_K_BLOCKS_HALF];                 // [col_half][k_block]
+    const int lane = tid & 31;
+    constexpr int NUM_K_BLOCKS = globals::TILE_N / globals::K_BLOCK_SIZE; // 8
+    constexpr int VEC8_PER_K_BLOCK = globals::K_BLOCK_SIZE / 8;           // 2 (8 bf16 = 16B load, 4 fp4x2 = 4B store)
+    bf16_2 A_bf16_reg[NUM_K_BLOCKS][VEC8_PER_K_BLOCK][4];
+
+    const uint32_t bf16_smem_base  = static_cast<uint32_t>(__cvta_generic_to_shared(&A_bf16_smem));
+    const uint32_t fp4x2_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(&A_fp4x2_smem));
+    const uint32_t sc0_smem_base   = static_cast<uint32_t>(__cvta_generic_to_shared(&A_sc_smem[0]));
+    const uint32_t sc1_smem_base   = static_cast<uint32_t>(__cvta_generic_to_shared(&A_sc_smem[1]));
 
     // Wait for the inputs to arrive
     __syncthreads();
     wait(inputs_arrived, 0);
 
-    // Load input matrix from shared memory (custom swizzling to avoid bank conflicts)
+    // Load input matrix from shared memory using conflict-free 128-bit loads
+    // (4 phases x 8 lanes x 4 banks = 32 distinct banks per phase).
+    // w = j ^ (lane & 1) ^ (lane >> 4) is conflict-free for both 128-bit loads
+    // and 32-bit stores, keeping A_bf16_reg indexed purely by compile-time constants.
+    const int w_xor = (lane & 1) ^ (lane >> 4);
     #pragma unroll
-    for (int col_half = 0; col_half < 2; col_half++) {
+    for (int i = 0; i < NUM_K_BLOCKS; i++) {
+        const int k_blk = (i + (lane >> 1)) & 7;
         #pragma unroll
-        for (int i = 0; i < NUM_K_BLOCKS_HALF; i++) {
-            const int k_block_idx = (i + tid/8)%NUM_K_BLOCKS_HALF + col_half*NUM_K_BLOCKS_HALF;
-            #pragma unroll
-            for (int j = 0; j < N_PER_K_BLOCK; j++) {
-                const int tile_col = k_block_idx*globals::K_BLOCK_SIZE + ((tid+j)*2)%globals::K_BLOCK_SIZE;
-                const int offset = (tile_row*globals::TILE_N + tile_col) * sizeof(bf16);
-                move<bf16_2>::lds(A_bf16_reg[col_half][i][j], static_cast<uint32_t>(__cvta_generic_to_shared(&A_bf16_smem)) + offset);
-            }
+        for (int j = 0; j < VEC8_PER_K_BLOCK; j++) {
+            const int w = j ^ w_xor;
+            const int offset = (tile_row*globals::TILE_N + k_blk*globals::K_BLOCK_SIZE + w*8) * sizeof(bf16);
+            uint4 raw;
+            asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
+                : "r"(bf16_smem_base + offset));
+            A_bf16_reg[i][j][0] = *reinterpret_cast<bf16_2 *>(&raw.x);
+            A_bf16_reg[i][j][1] = *reinterpret_cast<bf16_2 *>(&raw.y);
+            A_bf16_reg[i][j][2] = *reinterpret_cast<bf16_2 *>(&raw.z);
+            A_bf16_reg[i][j][3] = *reinterpret_cast<bf16_2 *>(&raw.w);
         }
     }
     __syncthreads();
 
-    // Perform NVFP4 quantization
-    #pragma unroll
-    for (int col_half = 0; col_half < 2; col_half++) {
-        // Calculate absolute maximum for each K block
-        float amax[NUM_K_BLOCKS_HALF];
+    // Perform NVFP4 quantization and store using conflict-free 32-bit stores
+    // (1 phase x 32 lanes x 1 bank = 32 distinct banks)
+    uint32_t sc_pack0 = 0, sc_pack1 = 0;
+    if constexpr (SCALE_2D) {
+        float amax_kb[NUM_K_BLOCKS];
         #pragma unroll
-        for (int i = 0; i < NUM_K_BLOCKS_HALF; i++) {
-            const int k_block_idx = (i + tid/8) % NUM_K_BLOCKS_HALF;
-            bf16_2 _amax = __habs2(A_bf16_reg[col_half][i][0]);
+        for (int i = 0; i < NUM_K_BLOCKS; i++) {
+            const int k_blk = (i + (lane >> 1)) & 7;
+            bf16_2 _amax = __hmax2(__habs2(A_bf16_reg[i][0][0]), __habs2(A_bf16_reg[i][0][1]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][0][2]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][0][3]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][0]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][1]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][2]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][3]));
+            float a = __bfloat162float(__hmax(_amax.x, _amax.y));
             #pragma unroll
-            for (int j = 1; j < N_PER_K_BLOCK; j++)
-                _amax = __hmax2(_amax, __habs2(A_bf16_reg[col_half][i][j]));
-            amax[k_block_idx] = __bfloat162float(__hmax(_amax.x, _amax.y));
-        }
-
-        // For 2D scaling, reduce amax across 16 rows
-        if constexpr (SCALE_2D) {
-            #pragma unroll
-            for (int mask = 8; mask >= 1; mask >>= 1) {
-                #pragma unroll
-                for (int i = 0; i < NUM_K_BLOCKS_HALF; i++)
-                    amax[i] = fmaxf(amax[i], __shfl_xor_sync(0xffffffff, amax[i], mask));
+            for (int kb = 0; kb < NUM_K_BLOCKS; kb++) {
+                if (k_blk == kb) amax_kb[kb] = a;
             }
         }
-
-        // Compute the local scales
+        // For 2D scaling, reduce amax across 16 rows
         #pragma unroll
-        for (int i = 0; i < NUM_K_BLOCKS_HALF; i++)
-            A_sc_reg[col_half][i] = __nv_fp8_e4m3(amax[i] / 6.0f * s_global_enc); // round-to-even
-
-        // Quantize input matrix to FP4 and store to shared memory
-        #pragma unroll
-        for (int i = 0; i < NUM_K_BLOCKS_HALF; i++) {
-            const int k_block_idx = (i + tid/8) % NUM_K_BLOCKS_HALF;
-            const float s_local_dec = static_cast<float>(A_sc_reg[col_half][k_block_idx]); // choked
-            const float s_enc = 1.0f / fmaxf(s_local_dec*s_global_dec, 0.000000000001f);
-            const int offset_base = tile_row*globals::TILE_N/2 + (k_block_idx + col_half*NUM_K_BLOCKS_HALF)*globals::K_BLOCK_SIZE/2;
+        for (int mask = 8; mask >= 1; mask >>= 1) {
             #pragma unroll
-            for (int j = 0; j < N_PER_K_BLOCK; j++) {
-                const int offset = offset_base + ((tid+j)&7);
-                const float2 scaled = {
-                    __bfloat162float(A_bf16_reg[col_half][i][j].x)*s_enc,
-                    __bfloat162float(A_bf16_reg[col_half][i][j].y)*s_enc
-                };
-                asm volatile("{st.shared.b8 [%0], %1;}"
-                    :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&A_fp4x2_smem)) + offset)
-                       "r"(static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(scaled, __NV_E2M1, cudaRoundNearest))));
+            for (int kb = 0; kb < NUM_K_BLOCKS; kb++)
+                amax_kb[kb] = fmaxf(amax_kb[kb], __shfl_xor_sync(0xffffffff, amax_kb[kb], mask));
+        }
+        fp8e4m3 sc_kb[NUM_K_BLOCKS];
+        #pragma unroll
+        for (int kb = 0; kb < NUM_K_BLOCKS; kb++) {
+            sc_kb[kb] = __nv_fp8_e4m3(amax_kb[kb] / 6.0f * s_global_enc); // round-to-even
+            if (kb < 4) sc_pack0 |= static_cast<uint32_t>(sc_kb[kb].__x) << (kb * 8);
+            else        sc_pack1 |= static_cast<uint32_t>(sc_kb[kb].__x) << ((kb - 4) * 8);
+        }
+        #pragma unroll
+        for (int i = 0; i < NUM_K_BLOCKS; i++) {
+            const int k_blk = (i + (lane >> 1)) & 7;
+            fp8e4m3 sc = sc_kb[0];
+            #pragma unroll
+            for (int kb = 1; kb < NUM_K_BLOCKS; kb++) {
+                if (k_blk == kb) sc = sc_kb[kb];
+            }
+            const float s_local_dec = static_cast<float>(sc);
+            const float s_enc = 1.0f / fmaxf(s_local_dec*s_global_dec, 0.000000000001f);
+            const int offset_base = tile_row*(globals::TILE_N/2) + k_blk*(globals::K_BLOCK_SIZE/2);
+            #pragma unroll
+            for (int j = 0; j < VEC8_PER_K_BLOCK; j++) {
+                const int w = j ^ w_xor;
+                uint32_t b0 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][0].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][0].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t b1 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][1].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][1].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t b2 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][2].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][2].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t b3 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][3].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][3].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                asm volatile("{st.shared.b32 [%0], %1;}"
+                    :: "r"(fp4x2_smem_base + offset_base + w*4), "r"(packed));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < NUM_K_BLOCKS; i++) {
+            const int k_blk = (i + (lane >> 1)) & 7;
+            bf16_2 _amax = __hmax2(__habs2(A_bf16_reg[i][0][0]), __habs2(A_bf16_reg[i][0][1]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][0][2]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][0][3]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][0]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][1]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][2]));
+            _amax = __hmax2(_amax, __habs2(A_bf16_reg[i][1][3]));
+            float amax = __bfloat162float(__hmax(_amax.x, _amax.y));
+            fp8e4m3 sc = __nv_fp8_e4m3(amax / 6.0f * s_global_enc); // round-to-even
+            uint32_t shift = (k_blk & 3) * 8;
+            if (k_blk < 4) sc_pack0 |= static_cast<uint32_t>(sc.__x) << shift;
+            else           sc_pack1 |= static_cast<uint32_t>(sc.__x) << shift;
+
+            const float s_local_dec = static_cast<float>(sc);
+            const float s_enc = 1.0f / fmaxf(s_local_dec*s_global_dec, 0.000000000001f);
+            const int offset_base = tile_row*(globals::TILE_N/2) + k_blk*(globals::K_BLOCK_SIZE/2);
+            #pragma unroll
+            for (int j = 0; j < VEC8_PER_K_BLOCK; j++) {
+                const int w = j ^ w_xor;
+                uint32_t b0 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][0].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][0].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t b1 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][1].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][1].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t b2 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][2].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][2].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t b3 = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(
+                    {__bfloat162float(A_bf16_reg[i][j][3].x)*s_enc, __bfloat162float(A_bf16_reg[i][j][3].y)*s_enc},
+                    __NV_E2M1, cudaRoundNearest));
+                uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                asm volatile("{st.shared.b32 [%0], %1;}"
+                    :: "r"(fp4x2_smem_base + offset_base + w*4), "r"(packed));
             }
         }
     }
@@ -679,11 +749,9 @@ __device__ inline void quantize_kernel(const globals &G) {
     // Store the scales to shared memory following NVIDIA's scale swizzle layout
     const int scale_offset = (tile_row%32) * 16 + (tile_row/32) * 4;
     asm volatile("{st.shared.b32 [%0], %1;}"
-        :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&A_sc_smem[0])) + scale_offset)
-           "r"(*reinterpret_cast<uint32_t *>(&A_sc_reg[0][0])));
+        :: "r"(sc0_smem_base + scale_offset), "r"(sc_pack0));
     asm volatile("{st.shared.b32 [%0], %1;}"
-        :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&A_sc_smem[1])) + scale_offset)
-           "r"(*reinterpret_cast<uint32_t *>(&A_sc_reg[1][0])));
+        :: "r"(sc1_smem_base + scale_offset), "r"(sc_pack1));
 
     // Store to global memory
     __syncthreads();
