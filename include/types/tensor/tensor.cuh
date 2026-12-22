@@ -149,11 +149,15 @@ template<int _nblocks_per_sm, int _ncta, bool _managed = true, bool _exclusive =
 
     __device__ inline ~tensor_allocator() {
         if constexpr (managed) {
+            asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
+            if constexpr (ncta == 2) {
+                asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+                asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+            } else {
+                asm volatile("bar.sync 0;\n" ::: "memory");
+            }
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
             if (warpid() == 0) {
-                if (ncta == 2) {
-                    asm volatile ("barrier.cluster.arrive.release.aligned;\n");
-                    asm volatile ("barrier.cluster.wait.acquire.aligned;\n");
-                }
                 deprovision();
             }
         }
