@@ -354,71 +354,101 @@ __device__ inline void kernel(const globals &G) {
     // We have 64 threads per block. Each thread handles 2 rows of 128 elements
     constexpr int ROWS_PER_THREAD = 2;
     constexpr int NUM_K_BLOCKS = globals::TILE_SIZE / globals::K_BLOCK_SIZE; // 4
-    constexpr int N_PER_K_BLOCK = globals::TILE_SIZE / 2 / NUM_K_BLOCKS;     // 16
-    bf16_2 A_bf16_reg[ROWS_PER_THREAD][NUM_K_BLOCKS][N_PER_K_BLOCK];
-    fp8e8m0 A_sc_reg[ROWS_PER_THREAD][NUM_K_BLOCKS];
+    constexpr int VEC8_PER_K_BLOCK = globals::K_BLOCK_SIZE / 8;              // 4 (8 bf16 = 16B load, 8 fp8 = 8B store)
+    bf16_2 A_bf16_reg[ROWS_PER_THREAD][NUM_K_BLOCKS][VEC8_PER_K_BLOCK][4];
 
-    // Load input matrix from shared memory (custom swizzling)
+    const uint32_t bf16_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(&A_bf16_smem));
+    const uint32_t fp8_smem_base  = static_cast<uint32_t>(__cvta_generic_to_shared(&A_fp8_smem));
+    const uint32_t sc_smem_base   = static_cast<uint32_t>(__cvta_generic_to_shared(&A_sc_smem));
+
+    // Load input matrix from shared memory using conflict-free 128-bit loads
+    // (4 phases x 8 lanes x 4 banks = 32 distinct banks per phase)
     #pragma unroll
     for (int r = 0; r < ROWS_PER_THREAD; r++) {
         int tile_row = tid + (r*64);
         #pragma unroll
         for (int i = 0; i < NUM_K_BLOCKS; i++) {
-            int k_block_idx = (i + tid/8) % NUM_K_BLOCKS; // 8 SMEM banks per K-block
+            int k_block_idx = (i + (tid >> 2)) & 3;
             #pragma unroll
-            for (int j = 0; j < N_PER_K_BLOCK; j++) {
-                int tile_col = k_block_idx*globals::K_BLOCK_SIZE + ((tid+j)*2)%globals::K_BLOCK_SIZE;
+            for (int j = 0; j < VEC8_PER_K_BLOCK; j++) {
+                int w = (j + (tid & 3)) & 3;
+                int tile_col = k_block_idx*globals::K_BLOCK_SIZE + w*8;
                 int offset = (tile_row*globals::TILE_SIZE + tile_col) * sizeof(bf16);
-                move<bf16_2>::lds(A_bf16_reg[r][i][j], static_cast<uint32_t>(__cvta_generic_to_shared(&A_bf16_smem)) + offset);
+                uint4 raw;
+                asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                    : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
+                    : "r"(bf16_smem_base + offset));
+                A_bf16_reg[r][i][j][0] = *reinterpret_cast<bf16_2 *>(&raw.x);
+                A_bf16_reg[r][i][j][1] = *reinterpret_cast<bf16_2 *>(&raw.y);
+                A_bf16_reg[r][i][j][2] = *reinterpret_cast<bf16_2 *>(&raw.z);
+                A_bf16_reg[r][i][j][3] = *reinterpret_cast<bf16_2 *>(&raw.w);
             }
         }
     }
     __syncthreads();
 
-    // Perform MXFP8 quantization
+    // Perform MXFP8 quantization and store using conflict-free 64-bit stores
+    // (2 phases x 16 lanes x 2 banks = 32 distinct banks per phase)
     #pragma unroll
     for (int r = 0; r < ROWS_PER_THREAD; r++) {
         int tile_row = tid + (r*64);
+        uint32_t sc_pack = 0;
         #pragma unroll
         for (int i = 0; i < NUM_K_BLOCKS; i++) {
-            int k_block_idx = (i + tid/8) % NUM_K_BLOCKS; // 8 SMEM banks per K-block
+            int k_block_idx = (i + (tid >> 2)) & 3;
 
             // Calculate absolute maximum
-            bf16_2 amax = __habs2(A_bf16_reg[r][i][0]);
+            bf16_2 amax = __hmax2(__habs2(A_bf16_reg[r][i][0][0]), __habs2(A_bf16_reg[r][i][0][1]));
+            amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][0][2]));
+            amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][0][3]));
             #pragma unroll
-            for (int j = 1; j < N_PER_K_BLOCK; j++)
-                amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][j]));
+            for (int j = 1; j < VEC8_PER_K_BLOCK; j++) {
+                amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][j][0]));
+                amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][j][1]));
+                amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][j][2]));
+                amax = __hmax2(amax, __habs2(A_bf16_reg[r][i][j][3]));
+            }
 
             // Compute scales
             // Must narrow to e8m0, rounding towards positive infinity and saturating to finite, then clamp
             // https://arxiv.org/pdf/2506.08027
             float scale = max(__bfloat162float(__hmax(amax.x, amax.y)) * 0.002232142857f, 0.000000000001f); // in theory lower clamp is not needed
-            A_sc_reg[r][k_block_idx].__x = __nv_cvt_float_to_e8m0(scale, __NV_SATFINITE, cudaRoundPosInf); // causes stack frame, but ignorable
-            float scale_inv = 1.0f / static_cast<float>(A_sc_reg[r][k_block_idx]); // utilizes the float() operator defined in __nv_fp8x2_e8m0
+            fp8e8m0 sc;
+            sc.__x = __nv_cvt_float_to_e8m0(scale, __NV_SATFINITE, cudaRoundPosInf);
+            sc_pack |= static_cast<uint32_t>(sc.__x) << (k_block_idx * 8);
+            float scale_inv = 1.0f / static_cast<float>(sc); // utilizes the float() operator defined in __nv_fp8x2_e8m0
 
             // Quantize and store to shared memory
             #pragma unroll
-            for (int j = 0; j < N_PER_K_BLOCK; j++) {
-                int tile_col = k_block_idx*globals::K_BLOCK_SIZE + ((tid+j)*2)%globals::K_BLOCK_SIZE;
+            for (int j = 0; j < VEC8_PER_K_BLOCK; j++) {
+                int w = (j + (tid & 3)) & 3;
+                int tile_col = k_block_idx*globals::K_BLOCK_SIZE + w*8;
                 int offset = (tile_row*globals::TILE_SIZE + tile_col) * sizeof(fp8e4m3);
-                fp8e4m3 A_fp8_reg[2] = {
-                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j].x) * scale_inv),
-                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j].y) * scale_inv)
+                fp8e4m3 lo[4] = {
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][0].x) * scale_inv),
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][0].y) * scale_inv),
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][1].x) * scale_inv),
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][1].y) * scale_inv)
                 };
-                asm volatile("{st.shared.b16 [%0], %1;}"
-                    :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&A_fp8_smem)) + offset)
-                       "h"(*reinterpret_cast<uint16_t *>(&A_fp8_reg[0])));
+                fp8e4m3 hi[4] = {
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][2].x) * scale_inv),
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][2].y) * scale_inv),
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][3].x) * scale_inv),
+                    __nv_fp8_e4m3(__bfloat162float(A_bf16_reg[r][i][j][3].y) * scale_inv)
+                };
+                asm volatile("{st.shared.v2.b32 [%0], {%1, %2};}"
+                    :: "r"(fp8_smem_base + offset),
+                       "r"(*reinterpret_cast<uint32_t *>(&lo[0])),
+                       "r"(*reinterpret_cast<uint32_t *>(&hi[0])));
             }
         }
 
-        // Store the scales to shared memory. Each thread will access 1 bank, so no need to swizzle,
-        // but we do have to follow this complicated layout pattern made by NVIDIA:
+        // Store the scales to shared memory following NVIDIA's tcgen05 scale factor layout:
         // https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-factor-a-layout-1x
         int scale_offset = (tile_row % 32) * 16 + // row
                            (tile_row / 32) * 4;   // column
         asm volatile("{st.shared.b32 [%0], %1;}"
-            :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&A_sc_smem)) + scale_offset)
-               "r"(*reinterpret_cast<uint32_t *>(&A_sc_reg[r][0])));
+            :: "r"(sc_smem_base + scale_offset), "r"(sc_pack));
     }
 
     // Store to global memory
