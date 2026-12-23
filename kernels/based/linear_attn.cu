@@ -65,8 +65,11 @@ __device__ void accumulate_a0(sv_fl<64> &a0_float, const ST &v) {
         acc.y += tmpf.y;
     }
     // __syncthreads();
-    atomicAdd(&a0_float[col],   acc.x);
-    atomicAdd(&a0_float[col+1], acc.y);
+    // Lanes 0..15 and 16..31 collide on the same 16 even/odd banks for col and col+1.
+    // Swapping atomic order for the upper half-warp spreads all 32 lanes across all 32 banks.
+    const int hi = laneid() >> 4;
+    atomicAdd(&a0_float[col + hi],       hi ? acc.y : acc.x);
+    atomicAdd(&a0_float[col + (1 - hi)], hi ? acc.x : acc.y);
 }
 
 // in pytorch, this computes, for a 16x64 tensor dst and 16x16 tensor src:
