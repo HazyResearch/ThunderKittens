@@ -16,9 +16,17 @@
  */
 template<typename op, ducks::st::all T> // T2, w, h can be inferred from dst as long as op is specialized
 __device__ static inline void unary_map(T &dst, const T &src) {
-    #pragma unroll
-    for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
-        dst.data[i] = op::template op<typename T::dtype>(src.data[i]);
+    if constexpr (T::rows == T::underlying_rows && T::cols == T::underlying_cols) {
+        #pragma unroll
+        for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
+            dst.data[i] = op::template op<typename T::dtype>(src.data[i]);
+        }
+    } else {
+        #pragma unroll
+        for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
+            int row = i/T::cols, col = i%T::cols;
+            dst[{row, col}] = op::template op<typename T::dtype>(src[{row, col}]);
+        }
     }
 }
 
@@ -36,9 +44,17 @@ __device__ static inline void unary_map(T &dst, const T &src) {
  */
 template<typename op, ducks::st::all T>
 __device__ static inline void bin_map(T &dst, const T &src, const typename T::dtype &param) {
-    #pragma unroll
-    for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
-        dst.data[i] = op::template op<typename T::dtype>(src.data[i], param);
+    if constexpr (T::rows == T::underlying_rows && T::cols == T::underlying_cols) {
+        #pragma unroll
+        for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
+            dst.data[i] = op::template op<typename T::dtype>(src.data[i], param);
+        }
+    } else {
+        #pragma unroll
+        for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
+            int row = i/T::cols, col = i%T::cols;
+            dst[{row, col}] = op::template op<typename T::dtype>(src[{row, col}], param);
+        }
     }
 }
 
@@ -56,9 +72,17 @@ __device__ static inline void bin_map(T &dst, const T &src, const typename T::dt
  */
 template<typename op, ducks::st::all T>
 __device__ static inline void bin_map(T &dst, const T &lhs, const T &rhs) {
-    #pragma unroll
-    for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
-        dst.data[i] = op::template op<typename T::dtype>(lhs.data[i], rhs.data[i]);
+    if constexpr (T::rows == T::underlying_rows && T::cols == T::underlying_cols) {
+        #pragma unroll
+        for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
+            dst.data[i] = op::template op<typename T::dtype>(lhs.data[i], rhs.data[i]);
+        }
+    } else {
+        #pragma unroll
+        for(int i = laneid(); i < T::num_elements; i += GROUP_THREADS) {
+            int row = i/T::cols, col = i%T::cols;
+            dst[{row, col}] = op::template op<typename T::dtype>(lhs[{row, col}], rhs[{row, col}]);
+        }
     }
 }
 
@@ -237,7 +261,7 @@ __device__ static inline void relu(T &dst, const T &src) {
  */
 template<ducks::st::all T, typename U>
 __device__ static inline void copy(T &dst, const U &src) {
-    bin_map<base_ops::copy, T>(dst, src);
+    bin_map<base_ops::copy2, T>(dst, dst, src);
 }
 
 // uniform binary maps
